@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,7 @@ class BerthingBatchRequest:
     slots: tuple[BerthingRequestSlot, ...]
     telemetry_frames: list[dict[str, Any]]
     lineage_edges: dict[str, list[str]] | None = None
+    on_slot_built: Callable[[int, BerthingRequestSlot, "PackedFeatureFrame"], None] | None = None
 
 
 @dataclass(frozen=True)

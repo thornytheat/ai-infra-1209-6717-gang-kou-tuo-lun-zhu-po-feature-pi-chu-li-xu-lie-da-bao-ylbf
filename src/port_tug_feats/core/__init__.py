@@ -1,8 +1,12 @@
 """Core infrastructure primitives for WAL storage, config hashing, and epoch propagation."""
 
+from port_tug_feats.core.bounded_cache import BoundedLRUCache, canonical_fingerprint
 from port_tug_feats.core.tug_wal_store import (
     DEFAULT_CONFIG_DIR,
     DEFAULT_DB_PATH,
+    BatchConflictError,
+    BatchNotFoundError,
+    BatchPostingInterrupted,
     EpochSnapshot,
     FeatureEpochBus,
     InvalidPayloadError,
@@ -19,6 +23,10 @@ from port_tug_feats.core.tug_wal_store import (
 )
 
 __all__ = [
+    "BoundedLRUCache",
+    "BatchConflictError",
+    "BatchNotFoundError",
+    "BatchPostingInterrupted",
     "DEFAULT_CONFIG_DIR",
     "DEFAULT_DB_PATH",
     "EpochSnapshot",
@@ -31,6 +39,7 @@ __all__ = [
     "TugWalStore",
     "UnsupportedSchemaError",
     "atomic_write_json",
+    "canonical_fingerprint",
     "compute_config_hash",
     "load_harbor_baselines",
     "load_schema_specs",

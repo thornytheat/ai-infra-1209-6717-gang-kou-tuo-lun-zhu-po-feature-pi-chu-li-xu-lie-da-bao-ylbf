@@ -34,6 +34,9 @@ class TideWelfordService:
             "draft_clearance_m": {"mean": 2.40, "variance": 0.64, "count": 480},
             "wind_drift_kn": {"mean": 0.72, "variance": 0.36, "count": 480},
         }
+        # Locked harbor reference moments are immutable configuration; build the
+        # normalized summary once instead of reconstructing snapshots per frame.
+        self._locked_summary: HydroMomentSummary | None = None
 
     def summarize_scalar_stream(self, metric_name: str, values: Iterable[float]) -> WelfordAccumulatorSnapshot:
         acc = WelfordChannelAccumulator(metric_name, eps=self._eps)
@@ -44,7 +47,9 @@ class TideWelfordService:
         return fit_hydro_moments(samples, eps=self._eps)
 
     def locked_reference_summary(self) -> HydroMomentSummary:
-        return summary_from_reference(self._reference_moments, eps=self._eps)
+        if self._locked_summary is None:
+            self._locked_summary = summary_from_reference(self._reference_moments, eps=self._eps)
+        return self._locked_summary
 
     def normalize_sample(
         self,

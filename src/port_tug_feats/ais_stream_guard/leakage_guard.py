@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
 from typing import Any, Iterable
@@ -246,4 +247,172 @@ def validate_lineage_dag_iterative(edges: dict[str, list[str]]) -> LineageValida
         topological_order=topo_order,
         scc_count=len(sccs),
         cycle_path=(),
+    )
+
+
+
+@dataclass
+class TelemetryFrameIndex:
+    """Batch-level once-only vessel bucket index over the RAW stream.
+
+    The same raw stream is shared by every slot in a batch.  A single cheap
+    pass groups raw row references by vessel IMO (empty-IMO and non-dict rows
+    are shared-visible), so each slot scans only its own bucket instead of the
+    whole stream.  Frames are still parsed per slot exactly as in the direct
+    guard path, which keeps the transient peak memory identical to a single
+    batch=1 run (no parallel parsed-frame cache is retained).
+    """
+
+    raw_count: int
+    by_vessel: dict[str, list[tuple[int, dict[str, Any]]]] = field(default_factory=dict)
+    shared_rows: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
+    non_dict_rows: list[tuple[int, Any]] = field(default_factory=list)
+
+    def visible_rows(self, vessel_imo_filter: str | None) -> list[tuple[int, Any]]:
+        """Return visible ``(raw_index, row)`` pairs in raw stream order."""
+        if not vessel_imo_filter:
+            rows: list[tuple[int, Any]] = []
+            for bucket in self.by_vessel.values():
+                rows.extend(bucket)
+            rows.extend(self.shared_rows)
+            rows.extend(self.non_dict_rows)
+            return sorted(rows, key=lambda item: item[0])
+        merged: list[tuple[int, Any]] = list(self.by_vessel.get(vessel_imo_filter, []))
+        merged.extend(self.shared_rows)
+        merged.extend(self.non_dict_rows)
+        return sorted(merged, key=lambda item: item[0])
+
+
+def _count_present_labels(frame: dict[str, Any]) -> tuple[int, tuple[str, ...]]:
+    stripped: list[str] = []
+    for label_key in FUTURE_LABEL_FIELDS:
+        if label_key in frame and frame[label_key] is not None:
+            stripped.append(label_key)
+    return len(stripped), tuple(stripped)
+
+
+def build_telemetry_index(raw_frames: Iterable[dict[str, Any]]) -> TelemetryFrameIndex:
+    """Group raw stream rows by vessel with one O(frames) pass (no full parsing)."""
+    by_vessel: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    shared_rows: list[tuple[int, dict[str, Any]]] = []
+    non_dict_rows: list[tuple[int, Any]] = []
+    raw_count = 0
+
+    for idx, frame in enumerate(raw_frames):
+        raw_count += 1
+        if not isinstance(frame, dict):
+            non_dict_rows.append((idx, frame))
+            continue
+        vessel_imo = str(frame.get("vessel_imo") or "").strip()
+        if vessel_imo:
+            by_vessel.setdefault(vessel_imo, []).append((idx, frame))
+        else:
+            shared_rows.append((idx, frame))
+
+    return TelemetryFrameIndex(
+        raw_count=raw_count,
+        by_vessel=by_vessel,
+        shared_rows=shared_rows,
+        non_dict_rows=non_dict_rows,
+    )
+
+
+def _sanitize_indexed_row(
+    idx: int,
+    frame: dict[str, Any],
+    *,
+    vessel_imo: str,
+    vessel_imo_filter: str | None,
+) -> tuple[SanitizedAisFrame | None, str | None, float | None, int]:
+    """Parse one visible raw row with the same rules as sanitize_telemetry_stream.
+
+    Returns ``(sanitized, malformed_reason, event_ts_utc, label_count)``.
+    """
+    frame_id = str(frame.get("frame_id") or f"UNNAMED-{idx}")
+    label_count, stripped_labels = _count_present_labels(frame)
+    try:
+        ev_utc, ev_iso = parse_utc_epoch(frame.get("event_ts", ""))
+    except InvalidPayloadError:
+        return None, f"{frame_id}:bad_event_ts", None, label_count
+
+    try:
+        sanitized = SanitizedAisFrame(
+            frame_id=frame_id,
+            vessel_imo=vessel_imo or (vessel_imo_filter or "UNKNOWN_IMO"),
+            tug_id=str(frame.get("tug_id") or "UNASSIGNED_TUG"),
+            sector_id=str(frame.get("sector_id") or "DEFAULT_HARBOR_SECTOR"),
+            event_ts_utc=ev_utc,
+            event_ts_iso=ev_iso,
+            lat=_finite_float(frame, "lat"),
+            lon=_finite_float(frame, "lon"),
+            sog_kn=_finite_float(frame, "sog_kn", 0.0),
+            bollard_pull_kn=_finite_float(frame, "bollard_pull_kn"),
+            vessel_draft_m=_finite_float(frame, "vessel_draft_m"),
+            tidal_velocity_kn=_finite_float(frame, "tidal_velocity_kn"),
+            draft_clearance_m=_finite_float(frame, "draft_clearance_m"),
+            wind_drift_kn=_finite_float(frame, "wind_drift_kn"),
+            tug_power_utilization=_finite_float(frame, "tug_power_utilization", 0.65),
+            sector_congestion_ratio=_finite_float(frame, "sector_congestion_ratio", 0.50),
+            class_logits=_parse_logits(frame.get("class_logits")),
+            stripped_labels=stripped_labels,
+        )
+    except (TypeError, ValueError) as exc:
+        return None, f"{frame_id}:{exc}", ev_utc, label_count
+    return sanitized, None, ev_utc, label_count
+
+
+def guard_report_from_index(
+    index: TelemetryFrameIndex,
+    *,
+    request_id: str,
+    request_ts: str | int | float,
+    vessel_imo_filter: str | None = None,
+) -> GuardAuditReport:
+    """Build the same GuardAuditReport as sanitize_telemetry_stream from raw buckets."""
+    req_utc, req_iso = parse_utc_epoch(request_ts)
+    accepted: list[SanitizedAisFrame] = []
+    future_ids: list[str] = []
+    malformed_reasons: list[str] = []
+    stripped_label_count = 0
+
+    for idx, row in index.visible_rows(vessel_imo_filter):
+        if not isinstance(row, dict):
+            malformed_reasons.append(f"row[{idx}]:not_dict")
+            continue
+        vessel_imo = str(row.get("vessel_imo") or "").strip()
+        sanitized, reason, ev_utc, label_count = _sanitize_indexed_row(
+            idx,
+            row,
+            vessel_imo=vessel_imo,
+            vessel_imo_filter=vessel_imo_filter,
+        )
+        if reason is not None and sanitized is None:
+            if reason.endswith(":bad_event_ts"):
+                malformed_reasons.append(reason)
+                continue
+            if ev_utc is not None and ev_utc > req_utc:
+                future_ids.append(str(row.get("frame_id") or f"UNNAMED-{idx}"))
+                continue
+            malformed_reasons.append(reason)
+            stripped_label_count += label_count
+            continue
+
+        assert sanitized is not None
+        if sanitized.event_ts_utc > req_utc:
+            future_ids.append(sanitized.frame_id)
+            continue
+        stripped_label_count += len(sanitized.stripped_labels)
+        accepted.append(sanitized)
+
+    accepted.sort(key=lambda item: (item.event_ts_utc, item.frame_id))
+    return GuardAuditReport(
+        request_id=request_id,
+        request_ts_utc=req_utc,
+        request_ts_iso=req_iso,
+        accepted_frames=tuple(accepted),
+        future_truncated_count=len(future_ids),
+        future_truncated_ids=tuple(future_ids),
+        stripped_label_count=stripped_label_count,
+        malformed_dropped_count=len(malformed_reasons),
+        malformed_reasons=tuple(malformed_reasons),
     )

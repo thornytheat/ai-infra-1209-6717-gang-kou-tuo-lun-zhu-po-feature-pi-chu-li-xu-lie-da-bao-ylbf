@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import threading
 
 from port_tug_feats.berth_batch_pack.contracts import PackedBatchResult, PackedFeatureFrame
+from port_tug_feats.core.bounded_cache import BoundedLRUCache
 from port_tug_feats.core.tug_wal_store import EpochSnapshot, TugWalStore
 from port_tug_feats.tug_feat_ledger.contracts import (
     LedgerExportResult,
@@ -20,6 +22,17 @@ from port_tug_feats.tug_feat_ledger.frame_archiver import (
 )
 
 
+def _ledger_cache_maxsize() -> int | None:
+    raw = os.environ.get("PTF_LEDGER_CACHE_MAX", "256").strip()
+    if raw.lower() in ("0", "unbounded", "none", "-1"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return 256
+    return value if value > 0 else None
+
+
 class TugFeatLedgerService:
     """Service archiving assembled feature frames with config_hash query cache invalidation."""
 
@@ -28,7 +41,7 @@ class TugFeatLedgerService:
         self._store = store
         self._bus = store.epoch_bus
         self._config_hash = self._bus.current_hash()
-        self._query_cache: dict[tuple[str, str | None, bool, str | None, int], LedgerSummaryReport] = {}
+        self._query_cache: BoundedLRUCache = BoundedLRUCache(_ledger_cache_maxsize())
         self.invalidation_count: int = 0
         self._bus.register_listener("tug_feat_ledger", self._on_epoch_change)
 
@@ -48,6 +61,11 @@ class TugFeatLedgerService:
     def cache_size(self) -> int:
         with self._lock:
             return len(self._query_cache)
+
+    def clear_query_cache(self) -> None:
+        """Drop cached query reports after an external (batch) ledger write."""
+        with self._lock:
+            self._query_cache.clear()
 
     def archive_batch(
         self,
@@ -84,7 +102,7 @@ class TugFeatLedgerService:
                 )
 
             report = query_ledger_records(self._store, qf, active_config_hash=cfg_hash)
-            self._query_cache[cache_key] = report
+            self._query_cache.set(cache_key, report)
             return report
 
     def export_json(

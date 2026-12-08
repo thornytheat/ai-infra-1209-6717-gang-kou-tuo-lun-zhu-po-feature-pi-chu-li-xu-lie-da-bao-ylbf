@@ -13,10 +13,10 @@ from urllib.parse import parse_qs, urlparse
 
 from port_tug_feats.ais_drop_fallback.service import AisDropFallbackService
 from port_tug_feats.ais_stream_guard.service import AisStreamGuardService
-from port_tug_feats.berth_batch_pack.contracts import (
-    BerthingBatchRequest,
-    BerthingRequestSlot,
-)
+from port_tug_feats.batch_dispatch.contracts import BatchSubmitRequest, FaultPolicy
+from port_tug_feats.batch_dispatch.payload import parse_assemble_payload
+from port_tug_feats.batch_dispatch.service import BatchDispatchService
+from port_tug_feats.berth_batch_pack.contracts import BerthingBatchRequest
 from port_tug_feats.berth_batch_pack.service import BerthBatchPackService
 from port_tug_feats.core.tug_wal_store import (
     DEFAULT_CONFIG_DIR,
@@ -39,7 +39,10 @@ from port_tug_feats.tug_schema_adapt.service import TugSchemaAdaptService
 ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "description": "Service health, active schema epoch, and storage mode"},
     {"method": "GET", "path": "/routes", "description": "List available HTTP endpoints"},
-    {"method": "POST", "path": "/api/tug/features", "description": "Assemble leakage-guarded, fallback-protected feature frames"},
+    {"method": "POST", "path": "/api/tug/features", "description": "Assemble leakage-guarded, fallback-protected feature frames (optional batch_id for idempotent posting)"},
+    {"method": "POST", "path": "/api/tug/batches", "description": "Submit a durable batch with receipt, caliber adjudication, and idempotent ledger posting"},
+    {"method": "GET", "path": "/api/tug/batches/{batch_id}", "description": "Read a batch receipt and submit-to-ledger reconciliation"},
+    {"method": "POST", "path": "/api/tug/batches/{batch_id}/retry", "description": "Resume an interrupted batch posting without duplicating ledger rows"},
     {"method": "POST", "path": "/api/tug/schema/upgrade", "description": "Optimistic-locked schema upgrade and downstream cache invalidation"},
     {"method": "POST", "path": "/api/tug/schema/rollback", "description": "Optimistic-locked schema rollback and epoch restoration"},
     {"method": "GET", "path": "/api/tug/ledger", "description": "Query config-hash-bound assembled frame and dropout audit ledger"},
@@ -58,6 +61,7 @@ class PortTugRuntime:
     batch_pack: BerthBatchPackService
     vault: TugFeatVaultService
     ledger: TugFeatLedgerService
+    batch_dispatch: BatchDispatchService | None = None
 
     @classmethod
     def build(
@@ -81,6 +85,7 @@ class PortTugRuntime:
         )
         vault = TugFeatVaultService(store=store)
         ledger = TugFeatLedgerService(store=store)
+        batch_dispatch = BatchDispatchService(store=store, batch_pack=batch_pack, ledger_service=ledger)
         return cls(
             store=store,
             guard=guard,
@@ -90,63 +95,59 @@ class PortTugRuntime:
             batch_pack=batch_pack,
             vault=vault,
             ledger=ledger,
+            batch_dispatch=batch_dispatch,
         )
 
     def handle_assemble_features(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise InvalidPayloadError("Request payload must be a JSON object.")
-        raw_slots = payload.get("slots")
-        if raw_slots is None and "requests" in payload:
-            raw_slots = payload.get("requests")
-        if not isinstance(raw_slots, list):
-            raise InvalidPayloadError("Field 'slots' must be a list of berthing request slots.")
 
-        telemetry_frames = payload.get("telemetry_frames")
-        if telemetry_frames is None:
-            telemetry_frames = []
-        if not isinstance(telemetry_frames, list):
-            raise InvalidPayloadError("Field 'telemetry_frames' must be a list.")
-
-        lineage_edges = payload.get("lineage_edges")
-        if lineage_edges is not None and not isinstance(lineage_edges, dict):
-            raise InvalidPayloadError("Field 'lineage_edges' must be a mapping of node -> dependencies.")
-
-        slots: list[BerthingRequestSlot] = []
-        for idx, item in enumerate(raw_slots):
-            if not isinstance(item, dict):
-                raise InvalidPayloadError(f"Slot at index {idx} must be a JSON object.")
-            req_id = str(item.get("request_id") or "").strip()
-            vessel_imo = str(item.get("vessel_imo") or "").strip()
-            sector_id = str(item.get("sector_id") or "DEFAULT_HARBOR_SECTOR").strip()
-            request_ts = item.get("request_ts")
-            valid_mask = bool(item.get("valid_mask", True))
-            if valid_mask and (not req_id or not vessel_imo or not request_ts):
-                raise InvalidPayloadError(
-                    f"Valid slot at index {idx} requires 'request_id', 'vessel_imo', and 'request_ts'."
-                )
-            slots.append(
-                BerthingRequestSlot(
-                    request_id=req_id or f"PAD-SLOT-{idx}",
-                    vessel_imo=vessel_imo or "PAD_IMO",
-                    sector_id=sector_id,
-                    request_ts=str(request_ts or "1970-01-01T00:00:00Z"),
-                    source_schema=str(item.get("source_schema") or "v1"),
-                    target_schema=(str(item["target_schema"]) if item.get("target_schema") else None),
-                    valid_mask=valid_mask,
-                )
+        # Durable batch path: a client-supplied batch_id enables idempotent
+        # submission, caliber adjudication, receipt, and retry semantics.
+        if payload.get("batch_id"):
+            outcome = self.batch_dispatch.submit_payload(
+                payload,
+                batch_id=str(payload["batch_id"]),
+                fault=payload.get("fault"),
             )
+            response = outcome.packed.to_dict() if outcome.packed is not None else {}
+            response["batch_id"] = outcome.receipt.batch_id
+            response["archived_ledger_ids"] = list(outcome.receipt.ledger_ids)
+            response["batch_receipt"] = outcome.receipt.to_dict()
+            return response
 
+        parsed = parse_assemble_payload(payload)
         packed = self.batch_pack.pack_batch(
             BerthingBatchRequest(
-                slots=tuple(slots),
-                telemetry_frames=telemetry_frames,
-                lineage_edges=lineage_edges,
+                slots=parsed.slots,
+                telemetry_frames=parsed.telemetry_frames,
+                lineage_edges=parsed.lineage_edges,
             )
         )
-        archive_ids = self.ledger.archive_batch(packed, include_masked=bool(payload.get("include_masked", False)))
+        archive_ids = self.ledger.archive_batch(packed, include_masked=parsed.include_masked)
         out = packed.to_dict()
         out["archived_ledger_ids"] = archive_ids
         return out
+
+    def handle_submit_batch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        outcome = self.batch_dispatch.submit(
+            BatchSubmitRequest(
+                payload=payload,
+                batch_id=(str(payload["batch_id"]) if payload.get("batch_id") else None),
+                fault=FaultPolicy.from_dict(payload.get("fault") if isinstance(payload.get("fault"), dict) else None),
+            )
+        )
+        return outcome.to_dict()
+
+    def handle_get_batch(self, batch_id: str) -> dict[str, Any]:
+        return self.batch_dispatch.get_receipt(batch_id).to_dict()
+
+    def handle_retry_batch(self, batch_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        fault = None
+        if isinstance(payload, dict):
+            fault = FaultPolicy.from_dict(payload.get("fault") if isinstance(payload.get("fault"), dict) else None)
+        outcome = self.batch_dispatch.retry_batch(batch_id, fault=fault)
+        return outcome.to_dict()
 
     def handle_upgrade_schema(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -270,6 +271,16 @@ def make_request_handler(runtime: PortTugRuntime) -> type[BaseHTTPRequestHandler
                     params = parse_qs(parsed.query)
                     result = runtime.handle_query_ledger(params)
                     self._send_json(HTTPStatus.OK, result)
+                elif parsed.path.startswith("/api/tug/batches/"):
+                    batch_id = parsed.path[len("/api/tug/batches/"):].strip("/")
+                    if not batch_id or "/" in batch_id:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"error": {"code": "PTF_NOT_FOUND", "message": f"Unknown route: {parsed.path}"}},
+                        )
+                    else:
+                        result = runtime.handle_get_batch(batch_id)
+                        self._send_json(HTTPStatus.OK, result)
                 else:
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
@@ -278,24 +289,41 @@ def make_request_handler(runtime: PortTugRuntime) -> type[BaseHTTPRequestHandler
             except PortTugError as exc:
                 self._send_json(exc.http_status, exc.to_dict())
 
+        def _read_optional_json_body(self) -> dict[str, Any]:
+            length_hdr = self.headers.get("Content-Length")
+            if length_hdr is None or int(length_hdr or 0) <= 0:
+                return {}
+            return self._read_json_body()
+
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             try:
-                payload = self._read_json_body()
-                if parsed.path == "/api/tug/features":
-                    result = runtime.handle_assemble_features(payload)
+                if parsed.path == "/api/tug/batches":
+                    payload = self._read_json_body()
+                    result = runtime.handle_submit_batch(payload)
                     self._send_json(HTTPStatus.OK, result)
-                elif parsed.path == "/api/tug/schema/upgrade":
-                    result = runtime.handle_upgrade_schema(payload)
-                    self._send_json(HTTPStatus.OK, result)
-                elif parsed.path == "/api/tug/schema/rollback":
-                    result = runtime.handle_rollback_schema(payload)
+                elif parsed.path.startswith("/api/tug/batches/") and parsed.path.endswith("/retry"):
+                    suffix = parsed.path[len("/api/tug/batches/"):-len("/retry")]
+                    batch_id = suffix.strip("/")
+                    payload = self._read_optional_json_body()
+                    result = runtime.handle_retry_batch(batch_id, payload)
                     self._send_json(HTTPStatus.OK, result)
                 else:
-                    self._send_json(
-                        HTTPStatus.NOT_FOUND,
-                        {"error": {"code": "PTF_NOT_FOUND", "message": f"Unknown route: {parsed.path}"}},
-                    )
+                    payload = self._read_json_body()
+                    if parsed.path == "/api/tug/features":
+                        result = runtime.handle_assemble_features(payload)
+                        self._send_json(HTTPStatus.OK, result)
+                    elif parsed.path == "/api/tug/schema/upgrade":
+                        result = runtime.handle_upgrade_schema(payload)
+                        self._send_json(HTTPStatus.OK, result)
+                    elif parsed.path == "/api/tug/schema/rollback":
+                        result = runtime.handle_rollback_schema(payload)
+                        self._send_json(HTTPStatus.OK, result)
+                    else:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"error": {"code": "PTF_NOT_FOUND", "message": f"Unknown route: {parsed.path}"}},
+                        )
             except PortTugError as exc:
                 self._send_json(exc.http_status, exc.to_dict())
 

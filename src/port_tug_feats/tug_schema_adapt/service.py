@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Any
 
+from port_tug_feats.core.bounded_cache import BoundedLRUCache
 from port_tug_feats.core.tug_wal_store import EpochSnapshot, FeatureEpochBus, TugWalStore
 from port_tug_feats.tug_schema_adapt.contracts import AdaptedFeatureVector, RawTugObservation
 from port_tug_feats.tug_schema_adapt.schema_bridge import (
@@ -12,6 +14,17 @@ from port_tug_feats.tug_schema_adapt.schema_bridge import (
     project_v2_to_v1_fallback,
     validate_schema_version,
 )
+
+
+def _cache_maxsize() -> int | None:
+    raw = os.environ.get("PTF_CACHE_MAX_ENTRIES", "4096").strip()
+    if raw.lower() in ("0", "unbounded", "none", "-1"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return 4096
+    return value if value > 0 else None
 
 
 class TugSchemaAdaptService:
@@ -31,7 +44,7 @@ class TugSchemaAdaptService:
             self._bus.current().specs if self._bus is not None else (specs or self._default_specs())
         )
         self._config_hash: str = self._bus.current_hash() if self._bus is not None else config_hash
-        self._cache: dict[tuple[str, str, str, str], AdaptedFeatureVector] = {}
+        self._cache: BoundedLRUCache = BoundedLRUCache(_cache_maxsize())
         self.invalidation_count: int = 0
 
         if self._bus is not None:
@@ -94,14 +107,37 @@ class TugSchemaAdaptService:
         obs: RawTugObservation,
         *,
         target_schema: str | None = None,
+        caliber: EpochSnapshot | None = None,
     ) -> AdaptedFeatureVector:
         with self._lock:
-            cfg_hash = self.active_config_hash()
-            dst = validate_schema_version(
-                target_schema
-                or (self._bus.current().schema_version if self._bus is not None else "v2")
+            if caliber is not None:
+                cfg_hash = caliber.config_hash
+                specs = caliber.specs
+                active_schema = caliber.schema_version
+                cache_scope = "pin"
+            else:
+                cfg_hash = self.active_config_hash()
+                specs = self._specs
+                active_schema = self._bus.current().schema_version if self._bus is not None else "v2"
+                cache_scope = "live"
+            dst = validate_schema_version(target_schema or active_schema)
+            # Content-addressed key: the observation id only carries the request
+            # and fallback tier, so a backfill/re-report that changes the physical
+            # values (possibly across a bin edge) must not reuse a stale vector.
+            cache_key = (
+                cache_scope,
+                cfg_hash,
+                obs.observation_id,
+                obs.source_schema,
+                dst,
+                obs.bollard_pull_kn,
+                obs.vessel_draft_m,
+                obs.tidal_velocity_kn,
+                obs.draft_clearance_norm,
+                obs.wind_drift_norm,
+                obs.tug_power_utilization,
+                obs.sector_congestion_ratio,
             )
-            cache_key = (cfg_hash, obs.observation_id, obs.source_schema, dst)
             cached = self._cache.get(cache_key)
             if cached is not None:
                 return AdaptedFeatureVector(
@@ -124,11 +160,11 @@ class TugSchemaAdaptService:
             result = bridge_observation(
                 obs,
                 target_schema=dst,
-                specs=self._specs,
+                specs=specs,
                 config_hash=cfg_hash,
                 cache_hit=False,
             )
-            self._cache[cache_key] = result
+            self._cache.set(cache_key, result)
             return result
 
     def downgrade_v2_to_v1(self, v2_values: tuple[float, float, float, float]) -> tuple[float, float, float]:

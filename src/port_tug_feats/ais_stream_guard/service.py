@@ -10,6 +10,9 @@ from port_tug_feats.ais_stream_guard.contracts import (
     TelemetryGuardRequest,
 )
 from port_tug_feats.ais_stream_guard.leakage_guard import (
+    TelemetryFrameIndex,
+    build_telemetry_index,
+    guard_report_from_index,
     in_half_open_window,
     parse_utc_epoch,
     sanitize_telemetry_stream,
@@ -22,6 +25,41 @@ class AisStreamGuardService:
 
     def __init__(self, default_lineage_edges: dict[str, list[str]] | None = None) -> None:
         self._default_lineage_edges = default_lineage_edges or {}
+
+    @property
+    def default_lineage_edges(self) -> dict[str, list[str]]:
+        return self._default_lineage_edges
+
+    def lineage_edges_for_batch(self, lineage_edges: dict[str, list[str]] | None) -> dict[str, list[str]]:
+        """Return the lineage graph that every slot of a batch must validate against."""
+        return lineage_edges if lineage_edges is not None else self._default_lineage_edges
+
+    def validate_batch_lineage(self, lineage_edges: dict[str, list[str]] | None) -> LineageValidationResult | None:
+        """Validate a batch lineage graph exactly once; return None when no rules apply."""
+        edges = self.lineage_edges_for_batch(lineage_edges)
+        if edges:
+            return self.validate_lineage(edges)
+        return None
+
+    def build_telemetry_index(self, raw_frames: list[dict[str, Any]]) -> TelemetryFrameIndex:
+        """Parse a shared raw stream once for an entire batch."""
+        return build_telemetry_index(raw_frames)
+
+    def filter_telemetry_with_index(
+        self,
+        request: TelemetryGuardRequest,
+        index: TelemetryFrameIndex,
+        *,
+        filter_by_vessel: bool = True,
+    ) -> GuardAuditReport:
+        """Produce the per-slot guard report from a batch-shared parsed index."""
+        vessel_filter = request.vessel_imo if filter_by_vessel else None
+        return guard_report_from_index(
+            index,
+            request_id=request.request_id,
+            request_ts=request.request_ts,
+            vessel_imo_filter=vessel_filter,
+        )
 
     def filter_telemetry(
         self,

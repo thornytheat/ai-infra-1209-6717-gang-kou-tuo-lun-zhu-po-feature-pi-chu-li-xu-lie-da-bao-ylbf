@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal, ROUND_HALF_UP
+from dataclasses import dataclass
 import math
 from typing import Any, Iterable
 
@@ -40,11 +41,11 @@ def _quantize_probabilities_decimal(probs: list[float]) -> tuple[str, ...]:
     )
 
 
-def compute_calibrated_softmax_and_energy(
+def softmax_energy_and_maxprob(
     logits: Iterable[float],
     temperature: float = 1.0,
-) -> tuple[tuple[str, ...], float, float]:
-    """Compute overflow-safe shifted LogSumExp Softmax probabilities and Helmholtz free energy."""
+) -> tuple[list[float], float, float]:
+    """Overflow-safe shifted LogSumExp softmax probs, Helmholtz energy, and max prob (float)."""
     if temperature <= 0.0 or not math.isfinite(temperature):
         raise InvalidPayloadError("Calibration temperature must be positive and finite.")
     raw = [float(x) for x in logits]
@@ -59,8 +60,17 @@ def compute_calibrated_softmax_and_energy(
     sum_exp = sum(exps)
     probs = [e / sum_exp for e in exps]
     helmholtz_energy = -temperature * (max_scaled + math.log(sum_exp))
+    return probs, round(helmholtz_energy, 9), max(probs)
+
+
+def compute_calibrated_softmax_and_energy(
+    logits: Iterable[float],
+    temperature: float = 1.0,
+) -> tuple[tuple[str, ...], float, float]:
+    """Compute overflow-safe shifted LogSumExp Softmax probabilities and Helmholtz free energy."""
+    probs, helmholtz_energy, max_prob = softmax_energy_and_maxprob(logits, temperature=temperature)
     quantized = _quantize_probabilities_decimal(probs)
-    return quantized, round(helmholtz_energy, 9), max(probs)
+    return quantized, helmholtz_energy, max_prob
 
 
 def compute_ece(
@@ -95,13 +105,25 @@ def compute_ece(
     return round(ece, 9)
 
 
-def assess_frame_ood(
+@dataclass(frozen=True)
+class _FrameVerdict:
+    """Float-only OOD verdict used by the hot routing loop (Decimal deferred to winner)."""
+
+    accepted: bool
+    helmholtz_energy: float
+    max_calibrated_prob: float
+    probs: tuple[float, ...]
+    max_sector_zscore: float
+    reasons: tuple[str, ...]
+
+
+def evaluate_frame_verdict(
     frame: AisFrameCandidate,
     *,
     baselines: dict[str, Any],
     welford_service: TideWelfordService,
-) -> OodAssessment:
-    """Evaluate geofence bounds, Welford Z-score, calibrated confidence, and Helmholtz energy."""
+) -> _FrameVerdict:
+    """Evaluate geofence, Welford Z-score, confidence, and Helmholtz energy (float math)."""
     ood_cfg = baselines["ood_detection"]
     temp = float(ood_cfg.get("temperature", 1.45))
     energy_threshold = float(ood_cfg.get("helmholtz_energy_threshold", -2.40))
@@ -112,7 +134,7 @@ def assess_frame_ood(
     max_sog = float(ood_cfg.get("max_sog_knots", 22.0))
     max_draft = float(ood_cfg.get("max_draft_m", 24.5))
 
-    quantized, energy, max_prob = compute_calibrated_softmax_and_energy(frame.class_logits, temperature=temp)
+    probs, energy, max_prob = softmax_energy_and_maxprob(frame.class_logits, temperature=temp)
     norm_hydro = welford_service.normalize_sample(
         HydroSample(
             tidal_velocity_kn=frame.tidal_velocity_kn,
@@ -141,13 +163,32 @@ def assess_frame_ood(
     if max_prob < min_conf:
         reasons.append("LOW_CALIBRATED_CONFIDENCE")
 
-    return OodAssessment(
+    return _FrameVerdict(
         accepted=(len(reasons) == 0),
         helmholtz_energy=energy,
         max_calibrated_prob=round(max_prob, 9),
-        calibrated_probs=quantized,
+        probs=tuple(probs),
         max_sector_zscore=round(max_z, 6),
         reasons=tuple(reasons),
+    )
+
+
+def assess_frame_ood(
+    frame: AisFrameCandidate,
+    *,
+    baselines: dict[str, Any],
+    welford_service: TideWelfordService,
+) -> OodAssessment:
+    """Evaluate geofence bounds, Welford Z-score, calibrated confidence, and Helmholtz energy."""
+    verdict = evaluate_frame_verdict(frame, baselines=baselines, welford_service=welford_service)
+    quantized = _quantize_probabilities_decimal(list(verdict.probs))
+    return OodAssessment(
+        accepted=verdict.accepted,
+        helmholtz_energy=verdict.helmholtz_energy,
+        max_calibrated_prob=verdict.max_calibrated_prob,
+        calibrated_probs=quantized,
+        max_sector_zscore=verdict.max_sector_zscore,
+        reasons=verdict.reasons,
     )
 
 
@@ -167,18 +208,18 @@ def resolve_three_tier_fallback(
     rolling_win_sec = float(win_cfg.get("terminal_rolling_window_min", 60)) * 60.0
     temp = float(baselines["ood_detection"].get("temperature", 1.45))
 
-    realtime_valid: list[tuple[AisFrameCandidate, OodAssessment]] = []
-    rolling_valid: list[tuple[AisFrameCandidate, OodAssessment]] = []
+    realtime_valid: list[tuple[AisFrameCandidate, _FrameVerdict]] = []
+    rolling_valid: list[tuple[AisFrameCandidate, _FrameVerdict]] = []
     ood_reasons: list[str] = []
     ood_rejected_count = 0
 
     for cand in candidates:
         if cand.event_ts_utc > request_ts_utc:
             continue
-        assessment = assess_frame_ood(cand, baselines=baselines, welford_service=welford_service)
-        if not assessment.accepted:
+        verdict = evaluate_frame_verdict(cand, baselines=baselines, welford_service=welford_service)
+        if not verdict.accepted:
             ood_rejected_count += 1
-            for reason in assessment.reasons:
+            for reason in verdict.reasons:
                 tag = f"{cand.frame_id}:{reason}"
                 if tag not in ood_reasons:
                     ood_reasons.append(tag)
@@ -186,13 +227,14 @@ def resolve_three_tier_fallback(
 
         age_sec = request_ts_utc - cand.event_ts_utc
         if 0.0 <= age_sec <= realtime_lag_sec:
-            realtime_valid.append((cand, assessment))
+            realtime_valid.append((cand, verdict))
         elif realtime_lag_sec < age_sec <= rolling_win_sec:
-            rolling_valid.append((cand, assessment))
+            rolling_valid.append((cand, verdict))
 
     if realtime_valid:
         realtime_valid.sort(key=lambda pair: (pair[0].event_ts_utc, pair[0].frame_id))
-        chosen, chosen_ood = realtime_valid[-1]
+        chosen, chosen_verdict = realtime_valid[-1]
+        chosen_probs = _quantize_probabilities_decimal(list(chosen_verdict.probs))
         return FallbackResolution(
             request_id=request_id,
             sector_id=chosen.sector_id,
@@ -208,8 +250,8 @@ def resolve_three_tier_fallback(
             ood_rejected=(ood_rejected_count > 0),
             ood_rejected_count=ood_rejected_count,
             ood_reasons=tuple(ood_reasons),
-            helmholtz_energy=chosen_ood.helmholtz_energy,
-            calibrated_probs=chosen_ood.calibrated_probs,
+            helmholtz_energy=chosen_verdict.helmholtz_energy,
+            calibrated_probs=chosen_probs,
             empty_pool_flag=False,
             source_frame_ids=(chosen.frame_id,),
         )
@@ -218,7 +260,8 @@ def resolve_three_tier_fallback(
         rolling_valid.sort(key=lambda pair: (pair[0].event_ts_utc, pair[0].frame_id))
         n = len(rolling_valid)
         frames = [p[0] for p in rolling_valid]
-        latest_ood = rolling_valid[-1][1]
+        latest_verdict = rolling_valid[-1][1]
+        latest_probs = _quantize_probabilities_decimal(list(latest_verdict.probs))
         return FallbackResolution(
             request_id=request_id,
             sector_id=sector_id,
@@ -234,8 +277,8 @@ def resolve_three_tier_fallback(
             ood_rejected=(ood_rejected_count > 0),
             ood_rejected_count=ood_rejected_count,
             ood_reasons=tuple(ood_reasons),
-            helmholtz_energy=latest_ood.helmholtz_energy,
-            calibrated_probs=latest_ood.calibrated_probs,
+            helmholtz_energy=latest_verdict.helmholtz_energy,
+            calibrated_probs=latest_probs,
             empty_pool_flag=False,
             source_frame_ids=tuple(f.frame_id for f in frames),
         )

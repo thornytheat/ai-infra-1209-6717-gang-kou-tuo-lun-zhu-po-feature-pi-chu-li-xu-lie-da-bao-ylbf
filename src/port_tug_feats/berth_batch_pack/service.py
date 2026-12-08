@@ -16,7 +16,7 @@ from port_tug_feats.berth_batch_pack.frame_packer import (
     max_batch_invariance_deviation,
     pack_berthing_batch,
 )
-from port_tug_feats.core.tug_wal_store import TugWalStore, load_schema_specs
+from port_tug_feats.core.tug_wal_store import EpochSnapshot, TugWalStore, load_schema_specs
 from port_tug_feats.tide_welford_stat.service import TideWelfordService
 from port_tug_feats.tug_schema_adapt.service import TugSchemaAdaptService
 
@@ -53,7 +53,12 @@ class BerthBatchPackService:
             return self._store.epoch_bus.current().schema_version
         return "v2"
 
-    def pack_batch(self, request: BerthingBatchRequest) -> PackedBatchResult:
+    def pack_batch(
+        self,
+        request: BerthingBatchRequest,
+        *,
+        caliber: EpochSnapshot | None = None,
+    ) -> PackedBatchResult:
         return pack_berthing_batch(
             request,
             guard_service=self._guard,
@@ -62,6 +67,7 @@ class BerthBatchPackService:
             schema_service=self._schema,
             default_target_schema=self._active_default_schema(),
             feature_dimensions=self._feature_dimensions,
+            caliber=caliber,
         )
 
     def pack_single(
@@ -70,13 +76,15 @@ class BerthBatchPackService:
         telemetry_frames: list[dict[str, Any]],
         *,
         lineage_edges: dict[str, list[str]] | None = None,
+        caliber: EpochSnapshot | None = None,
     ) -> PackedFeatureFrame:
         result = self.pack_batch(
             BerthingBatchRequest(
                 slots=(slot,),
                 telemetry_frames=telemetry_frames,
                 lineage_edges=lineage_edges,
-            )
+            ),
+            caliber=caliber,
         )
         return result.frames[0]
 

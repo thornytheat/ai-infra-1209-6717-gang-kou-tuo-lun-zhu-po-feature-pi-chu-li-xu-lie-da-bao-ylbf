@@ -8,7 +8,8 @@ from pathlib import Path
 import sys
 from typing import Any, Sequence
 
-from port_tug_feats.core.tug_wal_store import PortTugError
+from port_tug_feats.core.tug_wal_store import PortTugError, atomic_write_json
+from port_tug_feats.opsbench import run_benchmark, run_fault_replay, run_fuzz
 from port_tug_feats.server import PortTugRuntime
 from port_tug_feats.tug_feat_ledger.contracts import LedgerQueryFilter
 
@@ -87,6 +88,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_ldg.add_argument("--tier", default=None)
     p_ldg.add_argument("--limit", type=int, default=50)
     p_ldg.add_argument("--export", default=None, help="Optional atomic JSON export path")
+
+    p_run = sub.add_parser("run", help="Submit a batch JSON file through durable dispatch with receipt and reconciliation")
+    p_run.add_argument("--input", required=True, help="Path to JSON input containing slots & telemetry_frames")
+    p_run.add_argument("--batch-id", default=None, help="Client-stable idempotency key (defaults to payload batch_id or generated)")
+    p_run.add_argument("--export-receipt", default=None, help="Optional path to atomically write the batch receipt JSON")
+
+    p_bench = sub.add_parser("bench", help="Peak mixed-batch throughput and peak-memory benchmark")
+    p_bench.add_argument("--vessels", type=int, default=300)
+    p_bench.add_argument("--seed", type=int, default=42)
+    p_bench.add_argument("--repeats", type=int, default=5)
+    p_bench.add_argument("--fmin", type=int, default=10)
+    p_bench.add_argument("--fmax", type=int, default=60)
+    p_bench.add_argument("--cold", action="store_true", help="Build a fresh runtime per timed repeat")
+    p_bench.add_argument("--mode", choices=["pack", "submit"], default="pack")
+
+    p_fuzz = sub.add_parser("fuzz", help="Shuffle long/short sequences + backfill equivalence vs single runs")
+    p_fuzz.add_argument("--vessels", type=int, default=24)
+    p_fuzz.add_argument("--seed", type=int, default=20261206)
+    p_fuzz.add_argument("--rounds", type=int, default=4)
+    p_fuzz.add_argument("--fmin", type=int, default=4)
+    p_fuzz.add_argument("--fmax", type=int, default=48)
+
+    p_replay = sub.add_parser(
+        "fault-replay",
+        aliases=["fault_replay"],
+        help="Replay receipt-interrupt retry and concurrent contract rollback adjudication",
+    )
+    p_replay.add_argument("--vessels", type=int, default=24)
+    p_replay.add_argument("--seed", type=int, default=77)
+
     return parser
 
 
@@ -136,11 +167,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.export:
                 export_res = runtime.ledger.export_json(args.export, query_filter=LedgerQueryFilter(limit=args.limit))
                 result["export"] = export_res.to_dict()
+        elif args.command == "run":
+            payload = _load_json(Path(args.input))
+            outcome = runtime.batch_dispatch.submit_payload(payload, batch_id=args.batch_id)
+            result = outcome.to_dict()
+            if args.export_receipt:
+                receipt_path = atomic_write_json(Path(args.export_receipt), outcome.receipt.to_dict())
+                result["receipt_export"] = str(receipt_path)
+        elif args.command == "bench":
+            result = run_benchmark(
+                vessels=args.vessels,
+                seed=args.seed,
+                repeats=args.repeats,
+                fmin=args.fmin,
+                fmax=args.fmax,
+                cold=args.cold,
+                mode=args.mode,
+                db_path=args.db_path or ":memory:",
+            )
+        elif args.command == "fuzz":
+            result = run_fuzz(
+                vessels=args.vessels,
+                seed=args.seed,
+                shuffle_rounds=args.rounds,
+                fmin=args.fmin,
+                fmax=args.fmax,
+            )
+        elif args.command in ("fault-replay", "fault_replay"):
+            result = run_fault_replay(vessels=args.vessels, seed=args.seed)
         else:
             parser.print_help()
             return 2
 
         print(json.dumps(result, indent=2, ensure_ascii=False))
+        if args.command in ("fuzz", "fault-replay", "fault_replay") and not result.get("ok", False):
+            return 2
         return 0
     except PortTugError as exc:
         print(json.dumps(exc.to_dict(), indent=2, ensure_ascii=False), file=sys.stderr)

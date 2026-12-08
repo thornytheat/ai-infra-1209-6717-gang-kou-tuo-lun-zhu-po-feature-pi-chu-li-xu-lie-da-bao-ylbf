@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Any, Iterable
 
@@ -16,6 +17,7 @@ from port_tug_feats.ais_drop_fallback.dropout_mux import (
     compute_ece,
     resolve_three_tier_fallback,
 )
+from port_tug_feats.core.bounded_cache import BoundedLRUCache, canonical_fingerprint
 from port_tug_feats.core.tug_wal_store import (
     EpochSnapshot,
     FeatureEpochBus,
@@ -23,6 +25,47 @@ from port_tug_feats.core.tug_wal_store import (
     load_harbor_baselines,
 )
 from port_tug_feats.tide_welford_stat.service import TideWelfordService
+
+
+def _fallback_cache_maxsize() -> int | None:
+    raw = os.environ.get("PTF_CACHE_MAX_ENTRIES", "4096").strip()
+    if raw.lower() in ("0", "unbounded", "none", "-1"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return 4096
+    return value if value > 0 else None
+
+
+def _candidate_content_key(cand_list: list[AisFrameCandidate]) -> tuple[Any, ...]:
+    """Hashable content key covering every value that can change a resolution.
+
+    Frame ids alone are insufficient: a backfill/re-report can reuse a frame id
+    with corrected telemetry, and keying on ids would return a stale tier/value.
+    The key is a nested tuple of primitives (C-level hashing, no JSON/sha cost)
+    and references the candidate scalar objects without retaining the candidate
+    dataclasses themselves in the cache key.
+    """
+    return tuple(
+        (
+            cand.frame_id,
+            cand.sector_id,
+            round(cand.event_ts_utc, 6),
+            cand.lat,
+            cand.lon,
+            cand.sog_kn,
+            cand.bollard_pull_kn,
+            cand.vessel_draft_m,
+            cand.tidal_velocity_kn,
+            cand.draft_clearance_m,
+            cand.wind_drift_kn,
+            cand.tug_power_utilization,
+            cand.sector_congestion_ratio,
+            cand.class_logits,
+        )
+        for cand in cand_list
+    )
 
 
 class AisDropFallbackService:
@@ -46,7 +89,7 @@ class AisDropFallbackService:
             reference_moments=self._baselines.get("reference_moments")
         )
         self._config_hash: str = self._bus.current_hash() if self._bus is not None else config_hash
-        self._cache: dict[tuple[str, str, str, float, tuple[str, ...]], FallbackResolution] = {}
+        self._cache: BoundedLRUCache = BoundedLRUCache(_fallback_cache_maxsize())
         self.invalidation_count: int = 0
 
         if self._bus is not None:
@@ -88,10 +131,13 @@ class AisDropFallbackService:
         candidates: Iterable[AisFrameCandidate],
     ) -> FallbackResolution:
         cand_list = list(candidates)
-        frame_sig = tuple(sorted(c.frame_id for c in cand_list))
+        # Digest the primitive content signature so cache keys stay tiny (the
+        # LRU never retains candidate payloads) while still detecting a
+        # same-id backfill/re-report whose values changed.
+        content_sig = canonical_fingerprint(_candidate_content_key(cand_list))
         with self._lock:
             cfg_hash = self.active_config_hash()
-            cache_key = (cfg_hash, request_id, sector_id, round(request_ts_utc, 3), frame_sig)
+            cache_key = (cfg_hash, request_id, sector_id, round(request_ts_utc, 3), content_sig)
             cached = self._cache.get(cache_key)
             if cached is not None:
                 return FallbackResolution(
@@ -125,7 +171,7 @@ class AisDropFallbackService:
                 welford_service=self._welford,
                 config_hash=cfg_hash,
             )
-            self._cache[cache_key] = resolved
+            self._cache.set(cache_key, resolved)
             return resolved
 
     def measure_ece(

@@ -67,6 +67,27 @@ class StorageReadOnlyError(PortTugError):
     http_status = 400
 
 
+class BatchConflictError(PortTugError):
+    """Same batch_id reused with a different payload fingerprint."""
+
+    code = "PTF_BATCH_ID_CONFLICT"
+    http_status = 409
+
+
+class BatchNotFoundError(PortTugError):
+    """Requested batch receipt does not exist."""
+
+    code = "PTF_BATCH_NOT_FOUND"
+    http_status = 404
+
+
+class BatchPostingInterrupted(PortTugError):
+    """Raised by fault injection when a ledger receipt delivery is interrupted."""
+
+    code = "PTF_BATCH_POSTING_INTERRUPTED"
+    http_status = 409
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -263,8 +284,78 @@ class TugWalStore:
                     ON tug_feature_ledger(config_hash);
                 CREATE INDEX IF NOT EXISTS idx_ledger_request_id
                     ON tug_feature_ledger(request_id);
+
+                CREATE TABLE IF NOT EXISTS batch_submissions (
+                    batch_id TEXT PRIMARY KEY,
+                    payload_fingerprint TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    caliber_epoch_version INTEGER,
+                    caliber_schema_version TEXT,
+                    caliber_config_hash TEXT,
+                    total_slots INTEGER NOT NULL DEFAULT 0,
+                    valid_count INTEGER NOT NULL DEFAULT 0,
+                    posted_count INTEGER NOT NULL DEFAULT 0,
+                    pending_count INTEGER NOT NULL DEFAULT 0,
+                    duplicate_skipped_count INTEGER NOT NULL DEFAULT 0,
+                    reused_count INTEGER NOT NULL DEFAULT 0,
+                    recomputed_count INTEGER NOT NULL DEFAULT 0,
+                    deferred_count INTEGER NOT NULL DEFAULT 0,
+                    error_code TEXT,
+                    error_message TEXT,
+                    receipt_json TEXT,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS batch_postings (
+                    batch_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    vessel_imo TEXT NOT NULL,
+                    sector_id TEXT NOT NULL,
+                    schema_version TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    fallback_tier TEXT NOT NULL,
+                    valid_mask INTEGER NOT NULL,
+                    ledger_id INTEGER,
+                    status TEXT NOT NULL,
+                    action TEXT NOT NULL DEFAULT 'planned',
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    frame_json TEXT NOT NULL DEFAULT '{}',
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (batch_id, request_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_batch_postings_status
+                    ON batch_postings(batch_id, status);
+                CREATE INDEX IF NOT EXISTS idx_batch_postings_ledger
+                    ON batch_postings(ledger_id);
                 """
             )
+        self._migrate_ledger_batch_column()
+
+    def _migrate_ledger_batch_column(self) -> None:
+        """Add batch identity columns/constraints to older ledger files (idempotent)."""
+        with self._lock:
+            columns = {str(row["name"]) for row in self._conn.execute("PRAGMA table_info(tug_feature_ledger)")}
+            if "batch_id" not in columns:
+                self._conn.execute("ALTER TABLE tug_feature_ledger ADD COLUMN batch_id TEXT")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ledger_batch_id ON tug_feature_ledger(batch_id)"
+            )
+            # One ledger row per (batch, request); legacy rows with NULL batch_id
+            # are exempt because SQLite treats NULLs as distinct in unique indexes.
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_ledger_batch_request "
+                "ON tug_feature_ledger(batch_id, request_id) WHERE batch_id IS NOT NULL"
+            )
+            batch_cols = {
+                str(row["name"]) for row in self._conn.execute("PRAGMA table_info(batch_submissions)")
+            }
+            if batch_cols and "caliber_schema_version" not in batch_cols:
+                self._conn.execute(
+                    "ALTER TABLE batch_submissions ADD COLUMN caliber_schema_version TEXT"
+                )
 
     def _ensure_initial_epoch(self) -> EpochSnapshot:
         with self._lock:

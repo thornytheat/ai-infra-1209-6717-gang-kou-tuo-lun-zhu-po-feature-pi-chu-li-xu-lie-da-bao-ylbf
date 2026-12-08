@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from port_tug_feats.ais_drop_fallback.contracts import AisFrameCandidate
 from port_tug_feats.ais_drop_fallback.service import AisDropFallbackService
 from port_tug_feats.ais_stream_guard.contracts import TelemetryGuardRequest
+from port_tug_feats.ais_stream_guard.leakage_guard import TelemetryFrameIndex
 from port_tug_feats.ais_stream_guard.service import AisStreamGuardService
 from port_tug_feats.berth_batch_pack.contracts import (
     BerthingBatchRequest,
@@ -14,6 +13,7 @@ from port_tug_feats.berth_batch_pack.contracts import (
     PackedBatchResult,
     PackedFeatureFrame,
 )
+from port_tug_feats.core.tug_wal_store import EpochSnapshot
 from port_tug_feats.tide_welford_stat.contracts import HydroSample
 from port_tug_feats.tide_welford_stat.service import TideWelfordService
 from port_tug_feats.tug_schema_adapt.contracts import RawTugObservation
@@ -53,24 +53,26 @@ def _pack_masked_padding_slot(
 def _assemble_single_valid_slot(
     slot: BerthingRequestSlot,
     *,
-    raw_frames: list[dict[str, Any]],
+    index: TelemetryFrameIndex,
     lineage_edges: dict[str, list[str]] | None,
     guard_service: AisStreamGuardService,
     welford_service: TideWelfordService,
     fallback_service: AisDropFallbackService,
     schema_service: TugSchemaAdaptService,
     default_target_schema: str,
+    caliber: EpochSnapshot | None,
 ) -> PackedFeatureFrame:
     """Assemble one valid slot strictly isolated from sibling slots in the batch."""
-    guard_report = guard_service.filter_telemetry(
+    guard_report = guard_service.filter_telemetry_with_index(
         TelemetryGuardRequest(
             request_id=slot.request_id,
             vessel_imo=slot.vessel_imo,
             sector_id=slot.sector_id,
             request_ts=slot.request_ts,
-            raw_frames=raw_frames,
+            raw_frames=(),
             lineage_edges=lineage_edges,
         ),
+        index,
         filter_by_vessel=True,
     )
 
@@ -122,7 +124,7 @@ def _assemble_single_valid_slot(
         sector_congestion_ratio=resolved.sector_congestion_ratio,
         source_schema=slot.source_schema,
     )
-    adapted = schema_service.transform(obs, target_schema=target_schema)
+    adapted = schema_service.transform(obs, target_schema=target_schema, caliber=caliber)
 
     return PackedFeatureFrame(
         request_id=slot.request_id,
@@ -154,13 +156,14 @@ def pack_berthing_batch(
     schema_service: TugSchemaAdaptService,
     default_target_schema: str,
     feature_dimensions: dict[str, list[str]],
+    caliber: EpochSnapshot | None = None,
 ) -> PackedBatchResult:
     """Pack batch slots while preserving strict single-item vs padded-batch invariance."""
-    cfg_hash = schema_service.active_config_hash()
+    cfg_hash = caliber.config_hash if caliber is not None else schema_service.active_config_hash()
     if not batch_request.slots:
         return PackedBatchResult(
             batch_status="EMPTY_BATCH",
-            schema_version=default_target_schema,
+            schema_version=(caliber.schema_version if caliber is not None else default_target_schema),
             config_hash=cfg_hash,
             total_slots=0,
             valid_count=0,
@@ -171,12 +174,19 @@ def pack_berthing_batch(
             tier_counts={},
         )
 
+    # Contract graph validation is request-level, not slot-level: validate once
+    # per batch instead of re-running the non-recursive Tarjan SCC for every slot.
+    guard_service.validate_batch_lineage(batch_request.lineage_edges)
+    # Parse the shared raw stream exactly once; every slot filters its own vessel
+    # bucket against its own request_ts without re-parsing the whole stream.
+    index = guard_service.build_telemetry_index(batch_request.telemetry_frames)
+
     packed_frames: list[PackedFeatureFrame] = []
     tier_counts: dict[str, int] = {}
     valid_count = 0
     padded_count = 0
 
-    for slot in batch_request.slots:
+    for slot_index, slot in enumerate(batch_request.slots):
         slot_schema = slot.target_schema or default_target_schema
         dim_names = tuple(feature_dimensions.get(slot_schema, feature_dimensions[default_target_schema]))
         if not slot.valid_mask:
@@ -191,14 +201,17 @@ def pack_berthing_batch(
             valid_count += 1
             frame = _assemble_single_valid_slot(
                 slot,
-                raw_frames=batch_request.telemetry_frames,
+                index=index,
                 lineage_edges=batch_request.lineage_edges,
                 guard_service=guard_service,
                 welford_service=welford_service,
                 fallback_service=fallback_service,
                 schema_service=schema_service,
                 default_target_schema=default_target_schema,
+                caliber=caliber,
             )
+            if batch_request.on_slot_built is not None:
+                batch_request.on_slot_built(slot_index, slot, frame)
         packed_frames.append(frame)
         tier_counts[frame.fallback_tier] = tier_counts.get(frame.fallback_tier, 0) + 1
 
