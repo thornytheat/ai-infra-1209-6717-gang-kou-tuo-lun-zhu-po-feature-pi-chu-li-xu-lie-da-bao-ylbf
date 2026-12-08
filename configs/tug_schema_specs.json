@@ -1,0 +1,55 @@
+{
+  "active_schema_version": "v2",
+  "active_epoch_version": 2,
+  "feature_dimensions": {
+    "v1": ["bollard_pull_kn", "vessel_draft_m", "tidal_velocity_kn"],
+    "v2": ["thrust_bin_idx", "current_resistance_bin", "draft_clearance_norm", "wind_drift_norm"],
+    "v3": [
+      "thrust_bin_idx",
+      "current_resistance_bin",
+      "draft_clearance_norm",
+      "wind_drift_norm",
+      "tug_power_utilization",
+      "sector_congestion_ratio"
+    ]
+  },
+  "schemas": {
+    "v1": {
+      "version_id": "v1",
+      "bollard_pull_kn_bounds": [150.0, 950.0],
+      "draft_bins_m": [6.0, 9.5, 12.5, 15.5, 19.0],
+      "tidal_velocity_bounds_kn": [-6.0, 6.0],
+      "default_tug_horsepower_kw": 3600.0
+    },
+    "v2": {
+      "version_id": "v2",
+      "thrust_kn_edges": [0.0, 280.0, 420.0, 580.0, 740.0, 1100.0],
+      "current_resistance_edges": [0.0, 0.35, 0.75, 1.25, 1.85, 3.0],
+      "bin_weight_profile": ["0.30", "0.25", "0.25", "0.20"],
+      "welford_eps": 1e-8
+    },
+    "v3": {
+      "version_id": "v3",
+      "thrust_kn_edges": [0.0, 260.0, 400.0, 560.0, 720.0, 1100.0],
+      "current_resistance_edges": [0.0, 0.30, 0.70, 1.20, 1.80, 3.0],
+      "bin_weight_profile": ["0.22", "0.20", "0.18", "0.15", "0.15", "0.10"],
+      "composite_utilization_cap": 1.25,
+      "congestion_scale": 12.0,
+      "welford_eps": 1e-8
+    }
+  },
+  "compatibility_rules": {
+    "supported_generations": ["v1", "v2", "v3"],
+    "allow_forward_upgrade": ["v1->v2", "v1->v3", "v2->v3"],
+    "allow_backward_downgrade": ["v3->v2", "v3->v1", "v2->v1"],
+    "lineage_dag_edges": {
+      "raw_ais_telemetry": [],
+      "hydro_tide_stream": [],
+      "stream_temporal_cut": ["raw_ais_telemetry", "hydro_tide_stream"],
+      "welford_hydro_stats": ["stream_temporal_cut"],
+      "schema_bin_projection": ["stream_temporal_cut", "welford_hydro_stats"],
+      "ais_dropout_mux": ["stream_temporal_cut", "welford_hydro_stats"],
+      "berth_feature_frame": ["schema_bin_projection", "ais_dropout_mux"]
+    }
+  }
+}

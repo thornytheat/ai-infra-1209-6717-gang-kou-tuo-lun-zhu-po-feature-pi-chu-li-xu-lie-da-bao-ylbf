@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "port-tug-feats"
+version = "0.1.0"
+description = "Port tugboat pilotage recommendation feature schema evolution and AIS dropout fallback engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+port-tug-feats = "port_tug_feats.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

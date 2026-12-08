@@ -1,0 +1,19 @@
+services:
+  port-tug-feats:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      PTF_HOST: 0.0.0.0
+      PTF_PORT: 8000
+      PTF_DB_PATH: /app/data/port_tug_feats.sqlite3
+      PTF_CONFIG_DIR: /app/configs
+      PTF_DATA_DIR: /app/data
+    ports:
+      - "${PTF_HOST_PORT:-19217}:8000"
+    volumes:
+      - ptf_feats_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  ptf_feats_data:

@@ -1,0 +1,71 @@
+{
+  "scenario_name": "ais_dropout_and_corrupted_frames",
+  "pilotage_requests": [
+    {
+      "request_id": "DEGRADED-REQ-ROLLING-01",
+      "vessel_imo": "IMO9512884",
+      "sector_id": "CHUANSAN_CONTAINER",
+      "request_ts": "2026-12-06T06:00:00Z",
+      "source_schema": "v2",
+      "target_schema": "v3",
+      "valid_mask": true
+    },
+    {
+      "request_id": "DEGRADED-REQ-OOD-02",
+      "vessel_imo": "IMO9990001",
+      "sector_id": "BEILUN_ORE_TERMINAL",
+      "request_ts": "2026-12-06T06:00:00Z",
+      "source_schema": "v1",
+      "target_schema": "v2",
+      "valid_mask": true
+    },
+    {
+      "request_id": "DEGRADED-REQ-EMPTY-03",
+      "vessel_imo": "IMO0000000",
+      "sector_id": "DEFAULT_HARBOR_SECTOR",
+      "request_ts": "2026-12-06T06:00:00Z",
+      "source_schema": "v2",
+      "target_schema": "v2",
+      "valid_mask": true
+    }
+  ],
+  "corrupted_telemetry_frames": [
+    {
+      "frame_id": "AIS-OOD-OFFSHORE-991",
+      "vessel_imo": "IMO9990001",
+      "tug_id": "UNKNOWN_TUG_X",
+      "sector_id": "BEILUN_ORE_TERMINAL",
+      "event_ts": "2026-12-06T05:59:00Z",
+      "lat": 35.4200,
+      "lon": 125.9100,
+      "sog_kn": 31.5,
+      "bollard_pull_kn": 1850.0,
+      "vessel_draft_m": 29.5,
+      "tidal_velocity_kn": 11.4,
+      "draft_clearance_m": -1.2,
+      "wind_drift_kn": 9.8,
+      "tug_power_utilization": 1.65,
+      "sector_congestion_ratio": 1.40,
+      "class_logits": [0.15, 0.14, 0.12, 0.11]
+    },
+    {
+      "frame_id": "AIS-FUTURE-POISON-992",
+      "vessel_imo": "IMO0000000",
+      "tug_id": "YONG_GANG_TUO_09",
+      "sector_id": "DEFAULT_HARBOR_SECTOR",
+      "event_ts": "2026-12-06T06:30:00Z",
+      "lat": 29.85,
+      "lon": 121.95,
+      "sog_kn": 5.0,
+      "bollard_pull_kn": 500.0,
+      "vessel_draft_m": 12.0,
+      "tidal_velocity_kn": 1.5,
+      "draft_clearance_m": 2.4,
+      "wind_drift_kn": 0.6,
+      "tug_power_utilization": 0.6,
+      "sector_congestion_ratio": 0.5,
+      "berth_actual_duration_min": 55.0,
+      "class_logits": [2.0, 1.0, 0.2, -0.3]
+    }
+  ]
+}

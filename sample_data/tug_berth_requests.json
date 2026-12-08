@@ -1,0 +1,31 @@
+{
+  "pilotage_requests": [
+    {
+      "request_id": "PILOT-REQ-20261206-001",
+      "vessel_imo": "IMO9451023",
+      "sector_id": "BEILUN_ORE_TERMINAL",
+      "request_ts": "2026-12-06T06:00:00Z",
+      "source_schema": "v1",
+      "target_schema": "v2",
+      "valid_mask": true
+    },
+    {
+      "request_id": "PILOT-REQ-20261206-002",
+      "vessel_imo": "IMO9512884",
+      "sector_id": "CHUANSAN_CONTAINER",
+      "request_ts": "2026-12-06T06:00:00Z",
+      "source_schema": "v2",
+      "target_schema": "v3",
+      "valid_mask": true
+    },
+    {
+      "request_id": "PILOT-REQ-20261206-003",
+      "vessel_imo": "IMO9624011",
+      "sector_id": "MEISHAN_DEEP_BERTH",
+      "request_ts": "2026-12-06T06:00:00+00:00",
+      "source_schema": "v3",
+      "target_schema": "v2",
+      "valid_mask": true
+    }
+  ]
+}

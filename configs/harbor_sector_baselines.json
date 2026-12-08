@@ -1,0 +1,68 @@
+{
+  "harbor_name": "NINGBO_ZHOUSHAN_PILOT_ZONE",
+  "temporal_window_minutes": {
+    "realtime_ais_max_lag_min": 5,
+    "terminal_rolling_window_min": 60
+  },
+  "ood_detection": {
+    "temperature": 1.45,
+    "helmholtz_energy_threshold": -2.40,
+    "max_sector_zscore": 4.2,
+    "min_calibrated_confidence": 0.55,
+    "valid_lat_range": [29.4, 30.3],
+    "valid_lon_range": [121.5, 122.6],
+    "max_sog_knots": 22.0,
+    "max_draft_m": 24.5
+  },
+  "reference_moments": {
+    "tidal_velocity_kn": {"mean": 1.85, "variance": 0.92, "count": 480},
+    "draft_clearance_m": {"mean": 2.40, "variance": 0.64, "count": 480},
+    "wind_drift_kn": {"mean": 0.72, "variance": 0.36, "count": 480}
+  },
+  "sector_baselines": {
+    "BEILUN_ORE_TERMINAL": {
+      "sector_id": "BEILUN_ORE_TERMINAL",
+      "bollard_pull_kn": 640.0,
+      "vessel_draft_m": 16.2,
+      "tidal_velocity_kn": 2.15,
+      "draft_clearance_m": 2.10,
+      "wind_drift_kn": 0.85,
+      "tug_power_utilization": 0.78,
+      "sector_congestion_ratio": 0.62,
+      "class_logits": [2.4, 1.1, 0.3, -0.4]
+    },
+    "CHUANSAN_CONTAINER": {
+      "sector_id": "CHUANSAN_CONTAINER",
+      "bollard_pull_kn": 520.0,
+      "vessel_draft_m": 13.8,
+      "tidal_velocity_kn": 1.60,
+      "draft_clearance_m": 2.65,
+      "wind_drift_kn": 0.64,
+      "tug_power_utilization": 0.66,
+      "sector_congestion_ratio": 0.54,
+      "class_logits": [2.1, 1.4, 0.2, -0.2]
+    },
+    "MEISHAN_DEEP_BERTH": {
+      "sector_id": "MEISHAN_DEEP_BERTH",
+      "bollard_pull_kn": 710.0,
+      "vessel_draft_m": 17.5,
+      "tidal_velocity_kn": 2.40,
+      "draft_clearance_m": 1.95,
+      "wind_drift_kn": 0.92,
+      "tug_power_utilization": 0.84,
+      "sector_congestion_ratio": 0.71,
+      "class_logits": [2.6, 1.2, 0.4, -0.5]
+    },
+    "DEFAULT_HARBOR_SECTOR": {
+      "sector_id": "DEFAULT_HARBOR_SECTOR",
+      "bollard_pull_kn": 480.0,
+      "vessel_draft_m": 12.4,
+      "tidal_velocity_kn": 1.50,
+      "draft_clearance_m": 2.50,
+      "wind_drift_kn": 0.60,
+      "tug_power_utilization": 0.62,
+      "sector_congestion_ratio": 0.45,
+      "class_logits": [1.8, 1.1, 0.2, -0.3]
+    }
+  }
+}
